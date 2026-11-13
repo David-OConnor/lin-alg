@@ -17,15 +17,16 @@ mod quaternion;
 mod util;
 mod vec;
 
-// #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx"))]
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+#[cfg(feature = "std")]
 mod simd;
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+#[cfg(feature = "std")]
 mod simd_primitives;
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+#[cfg(feature = "std")]
 pub use simd::pack_slice;
+#[cfg(feature = "std")]
+pub use simd_primitives::simd_backend;
 
 #[cfg(test)]
 mod tests;
@@ -96,7 +97,7 @@ pub mod f32 {
     use cudarc::driver::{CudaSlice, CudaStream};
 
     use super::f64;
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     pub use crate::{
         simd::*,
         simd_primitives::{f32x8, f32x16},
@@ -113,19 +114,19 @@ pub mod f32 {
     create_matrix!(f32);
 
     // 256-bit Vec and Quaternion
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_vec_shared!(f32x8, Vec3x8, Vec4x8);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_quaternion_shared!(f32x8, Vec3x8, Quaternionx8);
 
     // 512-bit Vec and Quaternion
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_vec_shared!(f32x16, Vec3x16, Vec4x16);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_quaternion_shared!(f32x16, Vec3x16, Quaternionx16);
 
     // Primitives (256-bit and 512-bit)
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_simd!(
         f32,
         f32x8,
@@ -136,7 +137,7 @@ pub mod f32 {
         quaternionx8,
         8
     );
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_simd!(
         f32,
         f32x16,
@@ -298,7 +299,7 @@ pub mod f64 {
     use cudarc::driver::{CudaSlice, CudaStream};
 
     use super::f32;
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     pub use crate::{
         simd::*,
         simd_primitives::{f64x4, f64x8},
@@ -315,19 +316,19 @@ pub mod f64 {
     create_matrix!(f64);
 
     // 256-bit Vec and Quaternion
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_vec_shared!(f64x4, Vec3x4, Vec4x4);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_quaternion_shared!(f64x4, Vec3x4, Quaternionx4);
 
     // 512-bit Vec and Quaternion
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_vec_shared!(f64x8, Vec3x8, Vec4x8);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_quaternion_shared!(f64x8, Vec3x8, Quaternionx8);
 
     // Primitives (256-bit and 512-bit)
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_simd!(
         f64,
         f64x4,
@@ -338,7 +339,7 @@ pub mod f64 {
         quaternionx4,
         4
     );
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    #[cfg(feature = "std")]
     create_simd!(
         f64,
         f64x8,

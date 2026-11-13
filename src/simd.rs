@@ -111,9 +111,9 @@ macro_rules! create_simd {
         impl $vec3_ty {
             /// Create a new x-lane, SoA Vec3 from an array.
             pub fn from_array(arr: [Vec3; $lanes]) -> Self {
-                let x_vals = arr.iter().map(|v| v.x).collect::<Vec<_>>();
-                let y_vals = arr.iter().map(|v| v.y).collect::<Vec<_>>();
-                let z_vals = arr.iter().map(|v| v.z).collect::<Vec<_>>();
+                let x_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].x);
+                let y_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].y);
+                let z_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].z);
 
                 Self {
                     x: $fx::from_slice(&x_vals),
@@ -123,9 +123,9 @@ macro_rules! create_simd {
             }
 
             pub fn from_slice(slice: &[Vec3]) -> Self {
-                let x_vals = slice.iter().map(|v| v.x).collect::<Vec<_>>();
-                let y_vals = slice.iter().map(|v| v.y).collect::<Vec<_>>();
-                let z_vals = slice.iter().map(|v| v.z).collect::<Vec<_>>();
+                let x_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].x);
+                let y_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].y);
+                let z_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].z);
 
                 Self {
                     x: $fx::from_slice(&x_vals),
@@ -175,10 +175,10 @@ macro_rules! create_simd {
 
         impl $vec4_ty {
             pub fn from_array(arr: [Vec4; $lanes]) -> Self {
-                let x_vals = arr.iter().map(|v| v.x).collect::<Vec<_>>();
-                let y_vals = arr.iter().map(|v| v.y).collect::<Vec<_>>();
-                let z_vals = arr.iter().map(|v| v.z).collect::<Vec<_>>();
-                let w_vals = arr.iter().map(|v| v.w).collect::<Vec<_>>();
+                let x_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].x);
+                let y_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].y);
+                let z_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].z);
+                let w_vals: [$f; $lanes] = std::array::from_fn(|i| arr[i].w);
 
                 Self {
                     x: $fx::from_slice(&x_vals),
@@ -189,10 +189,10 @@ macro_rules! create_simd {
             }
 
             pub fn from_slice(slice: &[Vec4]) -> Self {
-                let x_vals = slice.iter().map(|v| v.x).collect::<Vec<_>>();
-                let y_vals = slice.iter().map(|v| v.y).collect::<Vec<_>>();
-                let z_vals = slice.iter().map(|v| v.z).collect::<Vec<_>>();
-                let w_vals = slice.iter().map(|v| v.z).collect::<Vec<_>>();
+                let x_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].x);
+                let y_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].y);
+                let z_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].z);
+                let w_vals: [$f; $lanes] = std::array::from_fn(|i| slice[i].w);
 
                 Self {
                     x: $fx::from_slice(&x_vals),
@@ -500,7 +500,7 @@ macro_rules! create_simd {
                 // Now `padded.len()` is a multiple of x, so chunks_exact(x) will consume it fully.
                 let data = padded
                     .chunks_exact($lanes)
-                    .map(|chunk| $fx::load(chunk.as_ptr()))
+                    .map($fx::from_slice)
                     .collect();
 
                 let valid_lanes_last_chunk = if remainder == 0 { $lanes } else { remainder };
@@ -605,3 +605,36 @@ pub fn unpack_slice<T: Copy, const LANES: usize>(vals: &[[T; LANES]], len_orig: 
 }
 
 // todo: Unpack_slice_noncopy too
+
+/// Compile a whole kernel for each supported instruction set, then dispatch once.
+#[macro_export]
+macro_rules! simd_dispatch {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        $(#[$attr])*
+        $vis fn $name($($arg: $ty),*) -> $ret {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[target_feature(enable = "avx")]
+            unsafe fn avx($($arg: $ty),*) -> $ret $body
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[target_feature(enable = "avx512f")]
+            unsafe fn avx512($($arg: $ty),*) -> $ret $body
+
+            #[cfg(target_arch = "aarch64")]
+            #[target_feature(enable = "neon")]
+            unsafe fn neon($($arg: $ty),*) -> $ret $body
+
+            fn baseline($($arg: $ty),*) -> $ret $body
+
+            match $crate::simd_backend() {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                "AVX-512" => unsafe { avx512($($arg),*) },
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                "AVX" => unsafe { avx($($arg),*) },
+                #[cfg(target_arch = "aarch64")]
+                "NEON" => unsafe { neon($($arg),*) },
+                _ => baseline($($arg),*),
+            }
+        }
+    };
+}

@@ -1,837 +1,560 @@
 #![allow(non_camel_case_types)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
-
-//! Fundamental SIMD floating point types. Placeholder until `core::simd` is in standard.
+//! Fixed-width lanes with runtime-selected native instructions.
 
 use std::{
-    arch::x86_64::*,
+    array::from_fn,
     iter::Sum,
-    mem::transmute,
     ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 
-use num_traits::{MulAdd, real::Real};
+use num_traits::MulAdd;
 
-#[derive(Copy, Clone, Debug)]
-#[repr(transparent)]
-/// Similar to `core::simd`.
-pub struct f32x8(pub __m256);
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum Backend {
+    Scalar,
+    Sse2,
+    Avx,
+    Avx512,
+    Neon,
+}
 
-#[derive(Copy, Clone, Debug)]
-#[repr(transparent)]
-/// Similar to `core::simd`.
-pub struct f32x16(pub __m512);
+#[inline]
+fn backend() -> Backend {
+    static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
 
-#[derive(Copy, Clone, Debug)]
-#[repr(transparent)]
-/// Similar to `core::simd`.
-pub struct f64x4(pub __m256d);
+    *BACKEND.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if is_x86_feature_detected!("avx512f") {
+                return Backend::Avx512;
+            }
+            if is_x86_feature_detected!("avx") {
+                return Backend::Avx;
+            }
+            if is_x86_feature_detected!("sse2") {
+                return Backend::Sse2;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return Backend::Neon;
+        }
 
-#[derive(Copy, Clone, Debug)]
-#[repr(transparent)]
-/// Similar to `core::simd`.
-pub struct f64x8(pub __m512d);
+        Backend::Scalar
+    })
+}
 
-impl f32x8 {
-    pub fn from_slice(slice: &[f32]) -> Self {
-        Self::load(slice.as_ptr())
+/// Instruction set used for packed arithmetic.
+#[inline]
+pub fn simd_backend() -> &'static str {
+    match backend() {
+        Backend::Scalar => "Scalar",
+        Backend::Sse2 => "SSE2",
+        Backend::Avx => "AVX",
+        Backend::Avx512 => "AVX-512",
+        Backend::Neon => "NEON",
+    }
+}
+
+macro_rules! packed {
+    ($name:ident, $mask:ident, $f:ident, $n:expr, $calc:ident) => {
+        #[derive(Clone, Copy, Debug)]
+        #[repr(transparent)]
+        pub struct $name(pub [$f; $n]);
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct $mask([bool; $n]);
+
+        impl $mask {
+            #[inline]
+            pub fn any(self) -> bool {
+                self.0.into_iter().any(|v| v)
+            }
+            #[inline]
+            pub fn all(self) -> bool {
+                self.0.into_iter().all(|v| v)
+            }
+            #[inline]
+            pub fn select(self, yes: $name, no: $name) -> $name {
+                $name(from_fn(|i| if self.0[i] { yes.0[i] } else { no.0[i] }))
+            }
+        }
+
+        impl $name {
+            #[inline]
+            pub fn from_slice(slice: &[$f]) -> Self {
+                Self(slice[..$n].try_into().unwrap())
+            }
+            #[inline]
+            pub fn from_array(arr: [$f; $n]) -> Self {
+                Self(arr)
+            }
+            #[inline]
+            pub fn to_array(&self) -> [$f; $n] {
+                self.0
+            }
+            /// # Safety
+            /// `ptr` must reference at least this type's lane count of readable values.
+            #[inline]
+            pub unsafe fn load(ptr: *const $f) -> Self {
+                Self(unsafe { ptr.cast::<[$f; $n]>().read_unaligned() })
+            }
+            #[inline]
+            pub fn splat(val: $f) -> Self {
+                Self([val; $n])
+            }
+            #[inline]
+            pub fn sqrt(&self) -> Self {
+                Self($calc::<$n, 4>(self.0, self.0))
+            }
+            #[inline]
+            pub fn exp(&self) -> Self {
+                Self(self.0.map($f::exp))
+            }
+            #[inline]
+            pub fn max(self, rhs: Self) -> Self {
+                Self(from_fn(|i| self.0[i].max(rhs.0[i])))
+            }
+            #[inline]
+            pub fn min(self, rhs: Self) -> Self {
+                Self(from_fn(|i| self.0[i].min(rhs.0[i])))
+            }
+            #[inline]
+            pub fn abs(self) -> Self {
+                Self(self.0.map($f::abs))
+            }
+            #[inline]
+            pub fn round(self) -> Self {
+                Self(self.0.map($f::round))
+            }
+            #[inline]
+            pub fn replace(mut self, index: usize, value: $f) -> Self {
+                self.0[index] = value;
+
+                self
+            }
+            #[inline]
+            pub fn powi(self, n: i32) -> Self {
+                if n == 2 {
+                    return self * self;
+                }
+
+                let mut base = if n < 0 { Self::splat(1.) / self } else { self };
+                let mut n = n.unsigned_abs();
+                let mut result = Self::splat(1.);
+                while n > 0 {
+                    if n & 1 == 1 {
+                        result *= base;
+                    }
+                    n >>= 1;
+                    if n > 0 {
+                        base *= base;
+                    }
+                }
+
+                result
+            }
+            #[inline]
+            pub fn lt(self, other: Self) -> $mask {
+                $mask(from_fn(|i| self.0[i] < other.0[i]))
+            }
+            #[inline]
+            pub fn gt(self, other: Self) -> $mask {
+                $mask(from_fn(|i| self.0[i] > other.0[i]))
+            }
+            #[inline]
+            pub fn eq(self, other: Self) -> $mask {
+                $mask(from_fn(|i| self.0[i] == other.0[i]))
+            }
+            /// Maximum absolute error about 1.5e-7 for finite inputs.
+            #[inline]
+            pub fn erfc(self) -> Self {
+                let s = Self::splat;
+                let x = self.abs();
+                let t = s(1.) / (s(1.) + s(0.3275911) * x);
+                let poly = ((((s(1.061405429) * t - s(1.453152027)) * t + s(1.421413741)) * t
+                    - s(0.284496736))
+                    * t
+                    + s(0.254829592))
+                    * t;
+                let result = poly * (-(x * x)).exp();
+
+                self.lt(s(0.)).select(s(2.) - result, result)
+            }
+        }
+        impl Default for $name {
+            fn default() -> Self {
+                Self::splat(0.)
+            }
+        }
+        impl Neg for $name {
+            type Output = Self;
+            #[inline]
+            fn neg(self) -> Self {
+                Self(self.0.map(|v| -v))
+            }
+        }
+        impl Add for $name {
+            type Output = Self;
+            #[inline]
+            fn add(self, rhs: Self) -> Self {
+                Self($calc::<$n, 0>(self.0, rhs.0))
+            }
+        }
+        impl Sub for $name {
+            type Output = Self;
+            #[inline]
+            fn sub(self, rhs: Self) -> Self {
+                Self($calc::<$n, 1>(self.0, rhs.0))
+            }
+        }
+        impl Mul for $name {
+            type Output = Self;
+            #[inline]
+            fn mul(self, rhs: Self) -> Self {
+                Self($calc::<$n, 2>(self.0, rhs.0))
+            }
+        }
+        impl Div for $name {
+            type Output = Self;
+            #[inline]
+            fn div(self, rhs: Self) -> Self {
+                Self($calc::<$n, 3>(self.0, rhs.0))
+            }
+        }
+        impl AddAssign for $name {
+            #[inline]
+            fn add_assign(&mut self, rhs: Self) {
+                *self = *self + rhs;
+            }
+        }
+        impl SubAssign for $name {
+            #[inline]
+            fn sub_assign(&mut self, rhs: Self) {
+                *self = *self - rhs;
+            }
+        }
+        impl MulAssign for $name {
+            #[inline]
+            fn mul_assign(&mut self, rhs: Self) {
+                *self = *self * rhs;
+            }
+        }
+        impl DivAssign for $name {
+            #[inline]
+            fn div_assign(&mut self, rhs: Self) {
+                *self = *self / rhs;
+            }
+        }
+        impl MulAdd for $name {
+            type Output = Self;
+            #[inline]
+            fn mul_add(self, b: Self, c: Self) -> Self {
+                Self(from_fn(|i| self.0[i].mul_add(b.0[i], c.0[i])))
+            }
+        }
+        impl Sum for $name {
+            #[inline]
+            fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+                iter.fold(Self::splat(0.), |a, b| a + b)
+            }
+        }
+        impl<'a> Sum<&'a $name> for $name {
+            #[inline]
+            fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+                iter.copied().sum()
+            }
+        }
+    };
+}
+
+packed!(f32x8, f32x8Mask, f32, 8, calc_f32);
+packed!(f32x16, f32x16Mask, f32, 16, calc_f32);
+packed!(f64x4, f64x4Mask, f64, 4, calc_f64);
+packed!(f64x8, f64x8Mask, f64, 8, calc_f64);
+
+#[inline(always)]
+fn calc_f32<const N: usize, const OP: u8>(a: [f32; N], b: [f32; N]) -> [f32; N] {
+    // Inline lane arithmetic so a dispatched kernel can keep values in registers.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if OP < 4 {
+        return from_fn(|i| match OP {
+            0 => a[i] + b[i],
+            1 => a[i] - b[i],
+            2 => a[i] * b[i],
+            _ => a[i] / b[i],
+        });
     }
 
-    pub fn from_array(arr: [f32; 8]) -> Self {
-        Self::load(arr.as_ptr())
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        match backend() {
+            Backend::Avx512 if N >= 16 => return x86::f32_avx512::<N, OP>(a, b),
+            Backend::Avx512 | Backend::Avx => return x86::f32_avx::<N, OP>(a, b),
+            Backend::Sse2 => return x86::f32_sse2::<N, OP>(a, b),
+            _ => (),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if cfg!(target_feature = "neon") || matches!(backend(), Backend::Neon) {
+        return unsafe { neon::f32_neon::<N, OP>(a, b) };
     }
 
-    pub fn to_array(&self) -> [f32; 8] {
-        unsafe { transmute(self.0) }
+    from_fn(|i| match OP {
+        0 => a[i] + b[i],
+        1 => a[i] - b[i],
+        2 => a[i] * b[i],
+        3 => a[i] / b[i],
+        _ => a[i].sqrt(),
+    })
+}
+
+#[inline(always)]
+fn calc_f64<const N: usize, const OP: u8>(a: [f64; N], b: [f64; N]) -> [f64; N] {
+    // Inline lane arithmetic so a dispatched kernel can keep values in registers.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if OP < 4 {
+        return from_fn(|i| match OP {
+            0 => a[i] + b[i],
+            1 => a[i] - b[i],
+            2 => a[i] * b[i],
+            _ => a[i] / b[i],
+        });
     }
 
-    pub fn load(ptr: *const f32) -> Self {
-        unsafe { Self(_mm256_loadu_ps(ptr)) }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        match backend() {
+            Backend::Avx512 if N >= 8 => return x86::f64_avx512::<N, OP>(a, b),
+            Backend::Avx512 | Backend::Avx => return x86::f64_avx::<N, OP>(a, b),
+            Backend::Sse2 => return x86::f64_sse2::<N, OP>(a, b),
+            _ => (),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if cfg!(target_feature = "neon") || matches!(backend(), Backend::Neon) {
+        return unsafe { neon::f64_neon::<N, OP>(a, b) };
     }
 
-    pub fn splat(val: f32) -> Self {
-        unsafe { Self(_mm256_set1_ps(val)) }
-    }
+    from_fn(|i| match OP {
+        0 => a[i] + b[i],
+        1 => a[i] - b[i],
+        2 => a[i] * b[i],
+        3 => a[i] / b[i],
+        _ => a[i].sqrt(),
+    })
+}
 
-    pub fn sqrt(&self) -> Self {
-        unsafe { Self(_mm256_sqrt_ps(self.0)) }
-    }
-
-    // todo: Implement f64 variants of exp
-    pub fn exp(&self) -> Self {
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod x86 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    pub(super) unsafe fn f32_sse2<const N: usize, const OP: u8>(
+        a: [f32; N],
+        b: [f32; N],
+    ) -> [f32; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 4, 0);
         unsafe {
-            let max = _mm256_set1_ps(88.3762626647949_f32);
-            let min = _mm256_set1_ps(-87.3365447502136_f32);
-            let log2e = _mm256_set1_ps(1.4426950408889634_f32);
-            let ln2_hi = _mm256_set1_ps(0.693359375_f32);
-            let ln2_lo = _mm256_set1_ps(-2.12194440e-4_f32);
-
-            let c1 = _mm256_set1_ps(1.9875691500e-4_f32);
-            let c2 = _mm256_set1_ps(1.3981999507e-3_f32);
-            let c3 = _mm256_set1_ps(8.3334519073e-3_f32);
-            let c4 = _mm256_set1_ps(4.1665795894e-2_f32);
-            let c5 = _mm256_set1_ps(1.6666665459e-1_f32);
-            let c6 = _mm256_set1_ps(5.0000001201e-1_f32);
-
-            let x = _mm256_max_ps(_mm256_min_ps(self.0, max), min);
-
-            let y = _mm256_fmadd_ps(x, log2e, _mm256_set1_ps(0.5));
-            let y_floor = _mm256_round_ps(y, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
-            let n_i = _mm256_cvtps_epi32(y_floor);
-            let n_f = _mm256_cvtepi32_ps(n_i);
-
-            let r = _mm256_fnmadd_ps(n_f, ln2_hi, x);
-            let r = _mm256_fnmadd_ps(n_f, ln2_lo, r);
-
-            let mut p = _mm256_fmadd_ps(c1, r, c2);
-            p = _mm256_fmadd_ps(p, r, c3);
-            p = _mm256_fmadd_ps(p, r, c4);
-            p = _mm256_fmadd_ps(p, r, c5);
-            p = _mm256_fmadd_ps(p, r, c6);
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
-
-            let bias = _mm256_set1_epi32(127);
-            let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(n_i, bias));
-            let two_n = _mm256_castsi256_ps(e);
-
-            Self(_mm256_mul_ps(p, two_n))
-        }
-    }
-
-    // todo: f64 variants of erfc
-    pub fn erfc(self) -> Self {
-        // x >= 0 in our use (α r), but clamp anyway
-        let x = self.max(Self::splat(0.0));
-
-        // t = 1/(1 + p x)
-        let p = Self::splat(0.3275911);
-        let t = Self::splat(1.0) / (Self::splat(1.0) + p * x);
-
-        // Horner for ((((a5 t + a4) t + a3) t + a2) t + a1) t
-        let a1 = Self::splat(0.254829592);
-        let a2 = Self::splat(-0.284496736);
-        let a3 = Self::splat(1.421413741);
-        let a4 = Self::splat(-1.453152027);
-        let a5 = Self::splat(1.061405429);
-
-        let mut poly = a5.mul_add(t, a4);
-        poly = poly.mul_add(t, a3);
-        poly = poly.mul_add(t, a2);
-        poly = poly.mul_add(t, a1);
-        poly = poly * t;
-
-        // erfc(x) ≈ poly * exp(-x^2)
-        poly * (-(x * x)).exp()
-    }
-
-    pub fn max(self, rhs: Self) -> Self {
-        unsafe { Self(_mm256_max_ps(self.0, rhs.0)) }
-    }
-
-    pub fn min(self, rhs: Self) -> Self {
-        unsafe { Self(_mm256_min_ps(self.0, rhs.0)) }
-    }
-
-    /// todo: This doesn't match the core::simd API. What's the equivalent there?
-    /// todo: This is potentially a slow approach compared to using intrinsics
-    pub fn replace(self, index: usize, value: f32) -> Self {
-        let mut arr = self.to_array();
-        // This will panic if index >= 8, similar to core::simd::Simd::replace.
-        arr[index] = value;
-        Self::from_array(arr)
-    }
-
-    pub fn powi(self, mut n: i32) -> Self {
-        // todo: QC this one.
-        // Handle the zero exponent case: x^0 = 1 for any x.
-        if n == 0 {
-            return unsafe { Self(_mm256_set1_ps(1.0)) };
-        }
-
-        let mut base = self;
-        // If the exponent is negative, invert the base and use the positive exponent.
-        if n < 0 {
-            base = unsafe { Self(_mm256_div_ps(_mm256_set1_ps(1.0), base.0)) };
-            n = -n;
-        }
-
-        // Initialize result as 1 for each lane.
-        let mut result = unsafe { Self(_mm256_set1_ps(1.0)) };
-
-        // Exponentiation by squaring.
-        while n > 0 {
-            if n & 1 == 1 {
-                result *= base;
+            for i in (0..N).step_by(4) {
+                let a = _mm_loadu_ps(a.as_ptr().add(i));
+                let b = _mm_loadu_ps(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => _mm_add_ps(a, b),
+                    1 => _mm_sub_ps(a, b),
+                    2 => _mm_mul_ps(a, b),
+                    3 => _mm_div_ps(a, b),
+                    _ => _mm_sqrt_ps(a),
+                };
+                _mm_storeu_ps(out.as_mut_ptr().add(i), v);
             }
-            base = base * base;
-            n /= 2;
-        }
-        result
-    }
-
-    /// Lane‑wise “less than” comparison.
-
-    pub fn lt(self, other: Self) -> f32x8Mask {
-        // Use the new const-generic intrinsic.
-        unsafe { f32x8Mask(_mm256_cmp_ps::<{ _CMP_LT_OQ }>(self.0, other.0)) }
-    }
-
-    /// Lane‑wise “greater than” comparison.
-
-    pub fn gt(self, other: Self) -> f32x8Mask {
-        unsafe { f32x8Mask(_mm256_cmp_ps::<{ _CMP_GT_OQ }>(self.0, other.0)) }
-    }
-
-    /// Lane‑wise “equal to” comparison.
-
-    pub fn eq(self, other: Self) -> f32x8Mask {
-        unsafe { f32x8Mask(_mm256_cmp_ps::<{ _CMP_EQ_OQ }>(self.0, other.0)) }
-    }
-}
-
-impl Neg for f32x8 {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        f32x8::splat(0.) - self
-    }
-}
-
-impl Add for f32x8 {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_add_ps(self.0, rhs.0)) }
-    }
-}
-
-impl Sub for f32x8 {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_sub_ps(self.0, rhs.0)) }
-    }
-}
-
-impl Mul for f32x8 {
-    type Output = Self;
-
-    fn mul(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_mul_ps(self.0, rhs.0)) }
-    }
-}
-
-impl MulAdd for f32x8 {
-    type Output = Self;
-
-    fn mul_add(self, b: Self, c: Self) -> Self {
-        unsafe { Self(_mm256_fmadd_ps(self.0, b.0, c.0)) }
-    }
-}
-
-impl Div for f32x8 {
-    type Output = Self;
-
-    fn div(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_div_ps(self.0, rhs.0)) }
-    }
-}
-
-impl AddAssign for f32x8 {
-    fn add_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_add_ps(self.0, rhs.0)) }
-    }
-}
-
-impl SubAssign for f32x8 {
-    fn sub_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_sub_ps(self.0, rhs.0)) }
-    }
-}
-
-impl MulAssign for f32x8 {
-    fn mul_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_mul_ps(self.0, rhs.0)) }
-    }
-}
-
-impl DivAssign for f32x8 {
-    fn div_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_div_ps(self.0, rhs.0)) }
-    }
-}
-
-impl Sum for f32x8 {
-    /// Sum up a sequence of `f32x8` values by lane.
-    fn sum<I: Iterator<Item = f32x8>>(iter: I) -> Self {
-        iter.fold(Self::splat(0.0), |acc, x| acc + x)
-    }
-}
-
-impl<'a> Sum<&'a f32x8> for f32x8 {
-    /// Sum up a sequence of `&f32x8` by lane.
-    fn sum<I: Iterator<Item = &'a f32x8>>(iter: I) -> Self {
-        iter.fold(Self::splat(0.0), |acc, &x| acc + x)
-    }
-}
-
-impl f64x4 {
-    pub fn from_slice(slice: &[f64]) -> Self {
-        Self::load(slice.as_ptr())
-    }
-
-    pub fn from_array(arr: [f64; 4]) -> Self {
-        Self::load(arr.as_ptr())
-    }
-
-    pub fn to_array(&self) -> [f64; 4] {
-        unsafe { transmute(self.0) }
-    }
-
-    pub fn load(ptr: *const f64) -> Self {
-        unsafe { Self(_mm256_loadu_pd(ptr)) }
-    }
-
-    pub fn splat(val: f64) -> Self {
-        unsafe { Self(_mm256_set1_pd(val)) }
-    }
-
-    pub fn sqrt(&self) -> Self {
-        unsafe { Self(_mm256_sqrt_pd(self.0)) }
-    }
-
-    pub fn max(self, rhs: Self) -> Self {
-        unsafe { Self(_mm256_max_pd(self.0, rhs.0)) }
-    }
-
-    pub fn min(self, rhs: Self) -> Self {
-        unsafe { Self(_mm256_min_pd(self.0, rhs.0)) }
-    }
-
-    /// todo: This doesn't match the core::simd API. What's the equivalent there?
-    /// todo: This is potentially a slow approach compared to using intrinsics
-    pub fn replace(self, index: usize, value: f64) -> Self {
-        let mut arr = self.to_array();
-        // This will panic if index >= 8, similar to core::simd::Simd::replace.
-        arr[index] = value;
-        Self::from_array(arr)
-    }
-
-    pub fn powi(self, mut n: i32) -> Self {
-        // todo: QC this one.
-        // Handle the zero exponent case: x^0 = 1 for any x.
-        if n == 0 {
-            return unsafe { Self(_mm256_set1_pd(1.0)) };
         }
 
-        let mut base = self;
-        // If the exponent is negative, invert the base and use the positive exponent.
-        if n < 0 {
-            base = unsafe { Self(_mm256_div_pd(_mm256_set1_pd(1.0), base.0)) };
-            n = -n;
-        }
-
-        // Initialize result as 1 for each lane.
-        let mut result = unsafe { Self(_mm256_set1_pd(1.0)) };
-
-        // Exponentiation by squaring.
-        while n > 0 {
-            if n & 1 == 1 {
-                result *= base;
-            }
-            base = base * base;
-            n /= 2;
-        }
-        result
+        out
     }
-
-    /// Lane‑wise “less than” comparison.
-
-    pub fn lt(self, other: Self) -> f64x4Mask {
-        // Use the new const-generic intrinsic.
-        unsafe { f64x4Mask(_mm256_cmp_pd::<{ _CMP_LT_OQ }>(self.0, other.0)) }
-    }
-
-    /// Lane‑wise “greater than” comparison.
-
-    pub fn gt(self, other: Self) -> f64x4Mask {
-        unsafe { f64x4Mask(_mm256_cmp_pd::<{ _CMP_GT_OQ }>(self.0, other.0)) }
-    }
-
-    /// Lane‑wise “equal to” comparison.
-
-    pub fn eq(self, other: Self) -> f64x4Mask {
-        unsafe { f64x4Mask(_mm256_cmp_pd::<{ _CMP_EQ_OQ }>(self.0, other.0)) }
-    }
-}
-
-impl Neg for f64x4 {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        f64x4::splat(0.) - self
-    }
-}
-
-impl Add for f64x4 {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_add_pd(self.0, rhs.0)) }
-    }
-}
-
-impl Sub for f64x4 {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_sub_pd(self.0, rhs.0)) }
-    }
-}
-
-impl Mul for f64x4 {
-    type Output = Self;
-
-    fn mul(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_mul_pd(self.0, rhs.0)) }
-    }
-}
-
-impl MulAdd for f64x4 {
-    type Output = Self;
-
-    fn mul_add(self, b: Self, c: Self) -> Self {
-        unsafe { Self(_mm256_fmadd_pd(self.0, b.0, c.0)) }
-    }
-}
-
-impl Div for f64x4 {
-    type Output = Self;
-
-    fn div(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm256_div_pd(self.0, rhs.0)) }
-    }
-}
-
-impl AddAssign for f64x4 {
-    fn add_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_add_pd(self.0, rhs.0)) }
-    }
-}
-
-impl SubAssign for f64x4 {
-    fn sub_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_sub_pd(self.0, rhs.0)) }
-    }
-}
-
-impl MulAssign for f64x4 {
-    fn mul_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_mul_pd(self.0, rhs.0)) }
-    }
-}
-
-impl DivAssign for f64x4 {
-    fn div_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm256_div_pd(self.0, rhs.0)) }
-    }
-}
-
-impl f32x16 {
-    pub fn from_slice(slice: &[f32]) -> Self {
-        Self::load(slice.as_ptr())
-    }
-
-    pub fn from_array(arr: [f32; 16]) -> Self {
-        Self::load(arr.as_ptr())
-    }
-
-    pub fn to_array(&self) -> [f32; 16] {
-        unsafe { transmute(self.0) }
-    }
-
-    pub fn load(ptr: *const f32) -> Self {
-        unsafe { Self(_mm512_loadu_ps(ptr)) }
-    }
-
-    pub fn splat(val: f32) -> Self {
-        unsafe { Self(_mm512_set1_ps(val)) }
-    }
-
-    pub fn sqrt(&self) -> Self {
-        unsafe { Self(_mm512_sqrt_ps(self.0)) }
-    }
-
-    // todo: f64 variants of exp.
-    pub fn exp(&self) -> Self {
+    #[target_feature(enable = "avx")]
+    #[inline]
+    pub(super) unsafe fn f32_avx<const N: usize, const OP: u8>(
+        a: [f32; N],
+        b: [f32; N],
+    ) -> [f32; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 8, 0);
         unsafe {
-            let max = _mm512_set1_ps(88.3762626647949_f32);
-            let min = _mm512_set1_ps(-87.3365447502136_f32);
-            let log2e = _mm512_set1_ps(1.4426950408889634_f32);
-            let ln2_hi = _mm512_set1_ps(0.693359375_f32);
-            let ln2_lo = _mm512_set1_ps(-2.12194440e-4_f32);
-
-            let c1 = _mm512_set1_ps(1.9875691500e-4_f32);
-            let c2 = _mm512_set1_ps(1.3981999507e-3_f32);
-            let c3 = _mm512_set1_ps(8.3334519073e-3_f32);
-            let c4 = _mm512_set1_ps(4.1665795894e-2_f32);
-            let c5 = _mm512_set1_ps(1.6666665459e-1_f32);
-            let c6 = _mm512_set1_ps(5.0000001201e-1_f32);
-
-            let x = _mm512_max_ps(_mm512_min_ps(self.0, max), min);
-
-            let y = _mm512_fmadd_ps(x, log2e, _mm512_set1_ps(0.5));
-            let y_floor = _mm512_roundscale_ps::<0x9>(y); // floor, no-exc
-            let n_i = _mm512_cvtps_epi32(y_floor);
-            let n_f = _mm512_cvtepi32_ps(n_i);
-
-            let r = _mm512_fnmadd_ps(n_f, ln2_hi, x);
-            let r = _mm512_fnmadd_ps(n_f, ln2_lo, r);
-
-            let mut p = _mm512_fmadd_ps(c1, r, c2);
-            p = _mm512_fmadd_ps(p, r, c3);
-            p = _mm512_fmadd_ps(p, r, c4);
-            p = _mm512_fmadd_ps(p, r, c5);
-            p = _mm512_fmadd_ps(p, r, c6);
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-            p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-
-            let bias = _mm512_set1_epi32(127);
-            let e = _mm512_slli_epi32::<23>(_mm512_add_epi32(n_i, bias));
-            let two_n = _mm512_castsi512_ps(e);
-
-            Self(_mm512_mul_ps(p, two_n))
-        }
-    }
-
-    // todo: f64 variants of erfc
-    pub fn erfc(self) -> Self {
-        // x >= 0 in our use (α r), but clamp anyway
-        let x = self.max(Self::splat(0.0));
-
-        // t = 1/(1 + p x)
-        let p = Self::splat(0.3275911);
-        let t = Self::splat(1.0) / (Self::splat(1.0) + p * x);
-
-        // Horner for ((((a5 t + a4) t + a3) t + a2) t + a1) t
-        let a1 = Self::splat(0.254829592);
-        let a2 = Self::splat(-0.284496736);
-        let a3 = Self::splat(1.421413741);
-        let a4 = Self::splat(-1.453152027);
-        let a5 = Self::splat(1.061405429);
-
-        let mut poly = a5.mul_add(t, a4);
-        poly = poly.mul_add(t, a3);
-        poly = poly.mul_add(t, a2);
-        poly = poly.mul_add(t, a1);
-        poly = poly * t;
-
-        // erfc(x) ≈ poly * exp(-x^2)
-        poly * (-(x * x)).exp()
-    }
-
-    pub fn max(self, rhs: Self) -> Self {
-        unsafe { Self(_mm512_max_ps(self.0, rhs.0)) }
-    }
-
-    pub fn min(self, rhs: Self) -> Self {
-        unsafe { Self(_mm512_min_ps(self.0, rhs.0)) }
-    }
-    //
-    // pub fn mask_zero(self, mask: Mask8) -> Self {
-    //     unsafe { Self(_mm256_andnot_ps(mask.0, self.0)) } // keep where mask==0
-    // }
-
-    /// todo: This doesn't match the core::simd API. What's the equivalent there?
-    /// todo: This is potentially a slow approach compared to using intrinsics
-    pub fn replace(self, index: usize, value: f32) -> Self {
-        let mut arr = self.to_array();
-        // This will panic if index >= 16, similar to core::simd::Simd::replace.
-        arr[index] = value;
-        Self::from_array(arr)
-    }
-
-    pub fn powi(self, mut n: i32) -> Self {
-        // todo: QC this one.
-        // Handle the zero exponent case: x^0 = 1 for any x.
-        if n == 0 {
-            return unsafe { Self(_mm512_set1_ps(1.0)) };
-        }
-
-        let mut base = self;
-        // If the exponent is negative, invert the base and use the positive exponent.
-        if n < 0 {
-            base = unsafe { Self(_mm512_div_ps(_mm512_set1_ps(1.0), base.0)) };
-            n = -n;
-        }
-
-        // Initialize result as 1 for each lane.
-        let mut result = unsafe { Self(_mm512_set1_ps(1.0)) };
-
-        // Exponentiation by squaring.
-        while n > 0 {
-            if n & 1 == 1 {
-                result = result * base;
+            for i in (0..N).step_by(8) {
+                let a = _mm256_loadu_ps(a.as_ptr().add(i));
+                let b = _mm256_loadu_ps(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => _mm256_add_ps(a, b),
+                    1 => _mm256_sub_ps(a, b),
+                    2 => _mm256_mul_ps(a, b),
+                    3 => _mm256_div_ps(a, b),
+                    _ => _mm256_sqrt_ps(a),
+                };
+                _mm256_storeu_ps(out.as_mut_ptr().add(i), v);
             }
-            base = base * base;
-            n /= 2;
-        }
-        result
-    }
-}
-
-impl Neg for f32x16 {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        f32x16::splat(0.) - self
-    }
-}
-
-impl Add for f32x16 {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_add_ps(self.0, rhs.0)) }
-    }
-}
-
-impl Sub for f32x16 {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_sub_ps(self.0, rhs.0)) }
-    }
-}
-
-impl Mul for f32x16 {
-    type Output = Self;
-
-    fn mul(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_mul_ps(self.0, rhs.0)) }
-    }
-}
-
-impl MulAdd for f32x16 {
-    type Output = Self;
-
-    fn mul_add(self, b: Self, c: Self) -> Self {
-        unsafe { Self(_mm512_fmadd_ps(self.0, b.0, c.0)) }
-    }
-}
-
-impl Div for f32x16 {
-    type Output = Self;
-
-    fn div(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_div_ps(self.0, rhs.0)) }
-    }
-}
-
-impl AddAssign for f32x16 {
-    fn add_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_add_ps(self.0, rhs.0)) }
-    }
-}
-
-impl SubAssign for f32x16 {
-    fn sub_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_sub_ps(self.0, rhs.0)) }
-    }
-}
-
-impl MulAssign for f32x16 {
-    fn mul_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_mul_ps(self.0, rhs.0)) }
-    }
-}
-
-impl DivAssign for f32x16 {
-    fn div_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_div_ps(self.0, rhs.0)) }
-    }
-}
-
-impl f64x8 {
-    pub fn from_slice(slice: &[f64]) -> Self {
-        Self::load(slice.as_ptr())
-    }
-
-    pub fn from_array(arr: [f64; 8]) -> Self {
-        Self::load(arr.as_ptr())
-    }
-
-    pub fn to_array(&self) -> [f64; 8] {
-        unsafe { transmute(self.0) }
-    }
-
-    pub fn load(ptr: *const f64) -> Self {
-        unsafe { Self(_mm512_loadu_pd(ptr)) }
-    }
-
-    pub fn splat(val: f64) -> Self {
-        unsafe { Self(_mm512_set1_pd(val)) }
-    }
-
-    pub fn sqrt(&self) -> Self {
-        unsafe { Self(_mm512_sqrt_pd(self.0)) }
-    }
-
-    pub fn max(self, rhs: Self) -> Self {
-        unsafe { Self(_mm512_max_pd(self.0, rhs.0)) }
-    }
-
-    pub fn min(self, rhs: Self) -> Self {
-        unsafe { Self(_mm512_min_pd(self.0, rhs.0)) }
-    }
-
-    /// todo: This doesn't match the core::simd API. What's the equivalent there?
-    /// todo: This is potentially a slow approach compared to using intrinsics
-    pub fn replace(self, index: usize, value: f64) -> Self {
-        let mut arr = self.to_array();
-        // This will panic if index >= 8, similar to core::simd::Simd::replace.
-        arr[index] = value;
-        Self::from_array(arr)
-    }
-
-    pub fn powi(self, mut n: i32) -> Self {
-        // todo: QC this one.
-        // Handle the zero exponent case: x^0 = 1 for any x.
-        if n == 0 {
-            return unsafe { Self(_mm512_set1_pd(1.0)) };
         }
 
-        let mut base = self;
-        // If the exponent is negative, invert the base and use the positive exponent.
-        if n < 0 {
-            base = unsafe { Self(_mm512_div_pd(_mm512_set1_pd(1.0), base.0)) };
-            n = -n;
-        }
-
-        // Initialize result as 1 for each lane.
-        let mut result = unsafe { Self(_mm512_set1_pd(1.0)) };
-
-        // Exponentiation by squaring.
-        while n > 0 {
-            if n & 1 == 1 {
-                result *= base;
+        out
+    }
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    pub(super) unsafe fn f32_avx512<const N: usize, const OP: u8>(
+        a: [f32; N],
+        b: [f32; N],
+    ) -> [f32; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 16, 0);
+        unsafe {
+            for i in (0..N).step_by(16) {
+                let a = _mm512_loadu_ps(a.as_ptr().add(i));
+                let b = _mm512_loadu_ps(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => _mm512_add_ps(a, b),
+                    1 => _mm512_sub_ps(a, b),
+                    2 => _mm512_mul_ps(a, b),
+                    3 => _mm512_div_ps(a, b),
+                    _ => _mm512_sqrt_ps(a),
+                };
+                _mm512_storeu_ps(out.as_mut_ptr().add(i), v);
             }
-            base = base * base;
-            n /= 2;
         }
-        result
+
+        out
     }
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    pub(super) unsafe fn f64_sse2<const N: usize, const OP: u8>(
+        a: [f64; N],
+        b: [f64; N],
+    ) -> [f64; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 2, 0);
+        unsafe {
+            for i in (0..N).step_by(2) {
+                let a = _mm_loadu_pd(a.as_ptr().add(i));
+                let b = _mm_loadu_pd(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => _mm_add_pd(a, b),
+                    1 => _mm_sub_pd(a, b),
+                    2 => _mm_mul_pd(a, b),
+                    3 => _mm_div_pd(a, b),
+                    _ => _mm_sqrt_pd(a),
+                };
+                _mm_storeu_pd(out.as_mut_ptr().add(i), v);
+            }
+        }
 
-    // todo: You need powf too.
-}
-
-impl Neg for f64x8 {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        f64x8::splat(0.) - self
+        out
     }
-}
+    #[target_feature(enable = "avx")]
+    #[inline]
+    pub(super) unsafe fn f64_avx<const N: usize, const OP: u8>(
+        a: [f64; N],
+        b: [f64; N],
+    ) -> [f64; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 4, 0);
+        unsafe {
+            for i in (0..N).step_by(4) {
+                let a = _mm256_loadu_pd(a.as_ptr().add(i));
+                let b = _mm256_loadu_pd(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => _mm256_add_pd(a, b),
+                    1 => _mm256_sub_pd(a, b),
+                    2 => _mm256_mul_pd(a, b),
+                    3 => _mm256_div_pd(a, b),
+                    _ => _mm256_sqrt_pd(a),
+                };
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), v);
+            }
+        }
 
-impl Add for f64x8 {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_add_pd(self.0, rhs.0)) }
+        out
     }
-}
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    pub(super) unsafe fn f64_avx512<const N: usize, const OP: u8>(
+        a: [f64; N],
+        b: [f64; N],
+    ) -> [f64; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 8, 0);
+        unsafe {
+            for i in (0..N).step_by(8) {
+                let a = _mm512_loadu_pd(a.as_ptr().add(i));
+                let b = _mm512_loadu_pd(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => _mm512_add_pd(a, b),
+                    1 => _mm512_sub_pd(a, b),
+                    2 => _mm512_mul_pd(a, b),
+                    3 => _mm512_div_pd(a, b),
+                    _ => _mm512_sqrt_pd(a),
+                };
+                _mm512_storeu_pd(out.as_mut_ptr().add(i), v);
+            }
+        }
 
-impl Sub for f64x8 {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_sub_pd(self.0, rhs.0)) }
-    }
-}
-
-impl Mul for f64x8 {
-    type Output = Self;
-
-    fn mul(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_mul_pd(self.0, rhs.0)) }
-    }
-}
-
-impl MulAdd for f64x8 {
-    type Output = Self;
-
-    fn mul_add(self, b: Self, c: Self) -> Self {
-        unsafe { Self(_mm512_fmadd_pd(self.0, b.0, c.0)) }
-    }
-}
-
-impl Div for f64x8 {
-    type Output = Self;
-
-    fn div(self, rhs: Self) -> Self::Output {
-        unsafe { Self(_mm512_div_pd(self.0, rhs.0)) }
-    }
-}
-
-impl AddAssign for f64x8 {
-    fn add_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_add_pd(self.0, rhs.0)) }
-    }
-}
-
-impl SubAssign for f64x8 {
-    fn sub_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_sub_pd(self.0, rhs.0)) }
-    }
-}
-
-impl MulAssign for f64x8 {
-    fn mul_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_mul_pd(self.0, rhs.0)) }
-    }
-}
-
-impl DivAssign for f64x8 {
-    fn div_assign(&mut self, rhs: Self) {
-        unsafe { *self = Self(_mm512_div_pd(self.0, rhs.0)) }
-    }
-}
-
-/// A mask type for 8 lanes of f32 values. For compare operations.
-#[derive(Copy, Clone, Debug)]
-#[repr(transparent)]
-pub struct f32x8Mask(__m256);
-
-impl f32x8Mask {
-    /// Returns true if any lane is true.
-
-    pub fn any(self) -> bool {
-        unsafe { _mm256_movemask_ps(self.0) != 0 }
-    }
-
-    /// Returns true if all lanes are true.
-
-    pub fn all(self) -> bool {
-        unsafe { _mm256_movemask_ps(self.0) == 0xFF }
+        out
     }
 }
 
-/// A mask type for 4 lanes of f64 values. For compare operations.
-#[derive(Copy, Clone, Debug)]
-#[repr(transparent)]
-pub struct f64x4Mask(__m256d);
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(super) unsafe fn f32_neon<const N: usize, const OP: u8>(
+        a: [f32; N],
+        b: [f32; N],
+    ) -> [f32; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 4, 0);
+        unsafe {
+            for i in (0..N).step_by(4) {
+                let a = vld1q_f32(a.as_ptr().add(i));
+                let b = vld1q_f32(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => vaddq_f32(a, b),
+                    1 => vsubq_f32(a, b),
+                    2 => vmulq_f32(a, b),
+                    3 => vdivq_f32(a, b),
+                    _ => vsqrtq_f32(a),
+                };
+                vst1q_f32(out.as_mut_ptr().add(i), v);
+            }
+        }
 
-impl f64x4Mask {
-    /// Returns true if any lane is true.
-
-    pub fn any(self) -> bool {
-        unsafe { _mm256_movemask_pd(self.0) != 0 }
+        out
     }
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(super) unsafe fn f64_neon<const N: usize, const OP: u8>(
+        a: [f64; N],
+        b: [f64; N],
+    ) -> [f64; N] {
+        let mut out = [0.; N];
+        assert_eq!(N % 2, 0);
+        unsafe {
+            for i in (0..N).step_by(2) {
+                let a = vld1q_f64(a.as_ptr().add(i));
+                let b = vld1q_f64(b.as_ptr().add(i));
+                let v = match OP {
+                    0 => vaddq_f64(a, b),
+                    1 => vsubq_f64(a, b),
+                    2 => vmulq_f64(a, b),
+                    3 => vdivq_f64(a, b),
+                    _ => vsqrtq_f64(a),
+                };
+                vst1q_f64(out.as_mut_ptr().add(i), v);
+            }
+        }
 
-    /// Returns true if all lanes are true.
-
-    pub fn all(self) -> bool {
-        unsafe { _mm256_movemask_pd(self.0) == 0xFF }
+        out
     }
 }
