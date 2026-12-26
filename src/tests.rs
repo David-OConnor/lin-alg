@@ -514,3 +514,214 @@ fn test_simd_pack_vec3() {
         assert!((expected_1[i] - unpacked_1[i]).z.abs() < f32::EPSILON);
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn test_simd_exp_and_mul_add_parity() {
+    use num_traits::MulAdd;
+
+    fn ulp_f64(a: f64, b: f64) -> u64 {
+        if a.is_nan() && b.is_nan() {
+            return 0;
+        }
+        if a == b {
+            return 0;
+        }
+        if !a.is_finite() || !b.is_finite() {
+            return u64::MAX;
+        }
+        let sa = if a.to_bits() & (1 << 63) != 0 {
+            -((a.to_bits() & !(1 << 63)) as i64)
+        } else {
+            a.to_bits() as i64
+        };
+        let sb = if b.to_bits() & (1 << 63) != 0 {
+            -((b.to_bits() & !(1 << 63)) as i64)
+        } else {
+            b.to_bits() as i64
+        };
+        sa.abs_diff(sb)
+    }
+
+    fn ulp_f32(a: f32, b: f32) -> u32 {
+        if a.is_nan() && b.is_nan() {
+            return 0;
+        }
+        if a == b {
+            return 0;
+        }
+        if !a.is_finite() || !b.is_finite() {
+            return u32::MAX;
+        }
+        let sa = if a.to_bits() & (1 << 31) != 0 {
+            -((a.to_bits() & !(1 << 31)) as i32)
+        } else {
+            a.to_bits() as i32
+        };
+        let sb = if b.to_bits() & (1 << 31) != 0 {
+            -((b.to_bits() & !(1 << 31)) as i32)
+        } else {
+            b.to_bits() as i32
+        };
+        sa.abs_diff(sb)
+    }
+
+    // Sweep f64x4 and f64x8 exp for <= 1 ULP and monotonicity, plus edge cases.
+    let mut prev64 = -1.0_f64;
+    for k in 0..1024 {
+        let base = -20.0 + 40.0 * (k as f64 / 1024.0);
+        let arr4 = [base, base + 0.01, base + 0.02, base + 0.03];
+        let got4 = f64::f64x4::from_array(arr4).exp().to_array();
+        for i in 0..4 {
+            assert!(ulp_f64(got4[i], arr4[i].exp()) <= 1);
+        }
+        assert!(got4[0] >= prev64);
+        prev64 = got4[0];
+
+        let arr8 = [
+            base,
+            base + 0.01,
+            base + 0.02,
+            base + 0.03,
+            base + 0.04,
+            base + 0.05,
+            base + 0.06,
+            base + 0.07,
+        ];
+        let got8 = f64::f64x8::from_array(arr8).exp().to_array();
+        for i in 0..8 {
+            assert!(ulp_f64(got8[i], arr8[i].exp()) <= 1);
+        }
+    }
+
+    let edges64 = [
+        [f64::NEG_INFINITY, -745.0, -700.0, -0.0],
+        [0.0, 700.0, 710.0, f64::INFINITY],
+        [f64::NAN, f64::MIN_POSITIVE, -1e-10, 1e-10],
+    ];
+    for arr in edges64 {
+        let got = f64::f64x4::from_array(arr).exp().to_array();
+        for i in 0..4 {
+            assert!(ulp_f64(got[i], arr[i].exp()) <= 1);
+        }
+    }
+
+    // Sweep f32x8 and f32x16 exp for <= 1 ULP and monotonicity, plus edge cases.
+    let mut prev32 = -1.0_f32;
+    for k in 0..1024 {
+        let base = -20.0_f32 + 40.0_f32 * (k as f32 / 1024.0);
+        let arr8 = [
+            base,
+            base + 0.01,
+            base + 0.02,
+            base + 0.03,
+            base + 0.04,
+            base + 0.05,
+            base + 0.06,
+            base + 0.07,
+        ];
+        let got8 = f32x8::from_array(arr8).exp().to_array();
+        for i in 0..8 {
+            assert!(ulp_f32(got8[i], arr8[i].exp()) <= 1);
+        }
+        assert!(got8[0] >= prev32);
+        prev32 = got8[0];
+
+        let mut arr16 = [0.0_f32; 16];
+        for i in 0..16 {
+            arr16[i] = base + 0.005 * i as f32;
+        }
+        let got16 = f32::f32x16::from_array(arr16).exp().to_array();
+        for i in 0..16 {
+            assert!(ulp_f32(got16[i], arr16[i].exp()) <= 1);
+        }
+    }
+
+    let edges32 = [
+        f32::NEG_INFINITY,
+        -100.0,
+        -87.0,
+        -0.0,
+        0.0,
+        87.0,
+        90.0,
+        f32::NAN,
+    ];
+    let got_e32 = f32x8::from_array(edges32).exp().to_array();
+    for i in 0..8 {
+        assert!(ulp_f32(got_e32[i], edges32[i].exp()) <= 1);
+    }
+
+    // Bit-exact IEEE-754 mul_add parity for f64x4, f64x8, f32x8, f32x16.
+    let a4 = f64::f64x4::from_array([1.1, -2.3, 3.7, -0.125]);
+    let b4 = f64::f64x4::from_array([4.5, 0.75, -1.25, 8.125]);
+    let c4 = f64::f64x4::from_array([-0.5, 10.25, 0.0, -3.5]);
+    let r4 = a4.mul_add(b4, c4).to_array();
+    for i in 0..4 {
+        assert_eq!(r4[i].to_bits(), a4.0[i].mul_add(b4.0[i], c4.0[i]).to_bits());
+    }
+
+    let a8 = f64::f64x8::from_array([1.1, -2.3, 3.7, -0.125, 0.5, -9.2, 4.4, 2.25]);
+    let b8 = f64::f64x8::from_array([4.5, 0.75, -1.25, 8.125, -3.0, 1.5, 0.25, -7.5]);
+    let c8 = f64::f64x8::from_array([-0.5, 10.25, 0.0, -3.5, 2.0, -1.0, 6.25, 0.125]);
+    let r8 = a8.mul_add(b8, c8).to_array();
+    for i in 0..8 {
+        assert_eq!(r8[i].to_bits(), a8.0[i].mul_add(b8.0[i], c8.0[i]).to_bits());
+    }
+
+    let af8 = f32x8::from_array([1.1, -2.3, 3.7, -0.125, 0.5, -9.2, 4.4, 2.25]);
+    let bf8 = f32x8::from_array([4.5, 0.75, -1.25, 8.125, -3.0, 1.5, 0.25, -7.5]);
+    let cf8 = f32x8::from_array([-0.5, 10.25, 0.0, -3.5, 2.0, -1.0, 6.25, 0.125]);
+    let rf8 = af8.mul_add(bf8, cf8).to_array();
+    for i in 0..8 {
+        assert_eq!(
+            rf8[i].to_bits(),
+            af8.0[i].mul_add(bf8.0[i], cf8.0[i]).to_bits()
+        );
+    }
+
+    let af16 = f32::f32x16::from_array([
+        1.1, -2.3, 3.7, -0.125, 0.5, -9.2, 4.4, 2.25, -1.1, 2.3, -3.7, 0.125, -0.5, 9.2, -4.4,
+        -2.25,
+    ]);
+    let bf16 = f32::f32x16::splat(1.375);
+    let cf16 = f32::f32x16::splat(-0.625);
+    let rf16 = af16.mul_add(bf16, cf16).to_array();
+    for i in 0..16 {
+        assert_eq!(
+            rf16[i].to_bits(),
+            af16.0[i].mul_add(bf16.0[i], cf16.0[i]).to_bits()
+        );
+    }
+
+    // erfc parity across negative, zero, positive, and tail inputs.
+    let erfc_in64 = [-5.0, -0.5, 0.0, 2.5];
+    let erfc_got64 = f64::f64x4::from_array(erfc_in64).erfc().to_array();
+    for i in 0..4 {
+        let v = erfc_in64[i];
+        let x = v.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * x);
+        let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t;
+        let r = poly * (-(x * x)).exp();
+        let expected = if v < 0.0 { 2.0 - r } else { r };
+        assert!((erfc_got64[i] - expected).abs() < 1e-14);
+    }
+
+    let erfc_in32 = [-5.0_f32, -1.5, -0.5, 0.0, 0.25, 1.0, 3.0, 12.0];
+    let erfc_got32 = f32x8::from_array(erfc_in32).erfc().to_array();
+    for i in 0..8 {
+        let v = erfc_in32[i];
+        let x = v.abs();
+        let t = 1.0_f32 / (1.0_f32 + 0.3275911_f32 * x);
+        let poly = ((((1.061405429_f32 * t - 1.453152027_f32) * t + 1.421413741_f32) * t
+            - 0.284496736_f32)
+            * t
+            + 0.254829592_f32)
+            * t;
+        let r = poly * (-(x * x)).exp();
+        let expected = if v < 0.0_f32 { 2.0_f32 - r } else { r };
+        assert!((erfc_got32[i] - expected).abs() < 1e-6_f32);
+    }
+}
