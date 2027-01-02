@@ -433,6 +433,7 @@ macro_rules! create_vec {
         #[derive(Clone, Copy, Debug, PartialEq)]
         #[cfg_attr(feature = "encode", derive(Encode, Decode))]
         /// A len-3 column vector.
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct Vec3 {
             pub x: $f,
             pub y: $f,

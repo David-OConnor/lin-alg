@@ -413,9 +413,9 @@ pub mod f64 {
         pub fn to_le_bytes(&self) -> [u8; 3 * 8] {
             let mut result = [0; 3 * 8];
 
-            result[0..8].clone_from_slice(&self.x.to_ne_bytes());
-            result[8..16].clone_from_slice(&self.y.to_ne_bytes());
-            result[16..24].clone_from_slice(&self.z.to_ne_bytes());
+            result[0..8].clone_from_slice(&self.x.to_le_bytes());
+            result[8..16].clone_from_slice(&self.y.to_le_bytes());
+            result[16..24].clone_from_slice(&self.z.to_le_bytes());
 
             result
         }

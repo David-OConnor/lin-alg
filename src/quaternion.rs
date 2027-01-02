@@ -205,6 +205,7 @@ macro_rules! create_quaternion {
         /// with `Vec3`.
         #[derive(Clone, Copy, Debug, PartialEq)]
         #[cfg_attr(feature = "encode", derive(Encode, Decode))]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct Quaternion {
             pub w: $f,
             pub x: $f,
